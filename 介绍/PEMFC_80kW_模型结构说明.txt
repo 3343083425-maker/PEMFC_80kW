@@ -1,0 +1,152 @@
+============================================================
+PEMFC_80kW Simulink 模型结构说明（中文）
+============================================================
+
+一、这份说明的目的
+1) 让第一次接触该工程的人，能在不反复点开每个 MATLAB Function 的情况下，理解：
+   - 模型整体信号流（谁给谁提供信号、反馈回路在哪里）
+   - 每个子系统的物理意义与主要方程对应关系
+   - 关键信号的单位与命名规则（Goto/From 标签）
+2) 与脚本注释的关系
+   - build_final.m：更偏“代码层面 + 建模结构逐块解释”，适合边看脚本边理解搭建过程
+   - 本说明：更偏“系统层面 + 运行流程”，适合快速掌握整体架构与调参入口
+
+
+二、工程入口与文件角色
+1) 参数初始化入口
+   - 02_参数初始化\init.m
+     负责把常量、查表数据、标定参数、观测器增益等写入工作区（base workspace）
+
+2) 模型生成入口（核心）
+   - 03_建模与修复脚本\build_final.m
+     运行后自动生成 01_主模型\PEMFC_80kW.slx（同名模型存在会覆盖重建）
+
+3) 子系统 MATLAB Function 代码（被 build_final.m 注入到模型里）
+   - 04_子系统代码_最终版\cathode_dyn_fcn_code.m   阴极湿度动态
+   - 04_子系统代码_最终版\anode_dyn_fcn_code.m     阳极湿度动态
+   - 04_子系统代码_最终版\voltage_fcn_code.m       电压/膜模型
+   - 04_子系统代码_最终版\adsm_fcn_code.m          ADSM 观测器
+
+4) 运行与分析脚本（可选）
+   - 06_仿真运行与分析\run_simulation.m
+   - 06_仿真运行与分析\sensitivity_analysis.m
+
+
+三、模型总体架构（5 个子系统 + 顶层激励/显示）
+模型名称：PEMFC_80kW
+子系统：
+  S1 IC       ：输入工况生成（查表 + 压力单位换算 + 温度热惯性）
+  S2 Cathode  ：阴极相对湿度动态（phi_ca）
+  S3 Anode    ：阳极相对湿度动态（phi_an）
+  S4 Voltage  ：膜含水量/电导率/电压计算（V_st、U_cell、lambda_m…）
+  S5 ADSM     ：自适应滑模观测器（phi_hat_ca、phi_hat_an、s_sliding…）
+
+信号流（核心闭环）：
+  I  ─→ IC ─→(I, OER, p_ca, p_an, T_ca, T_an, valve_a) ─┬→ Cathode ─→ phi_ca ─┐
+                                                         ├→ Anode   ─→ phi_an ─┤
+                                                         └→ Voltage(结合 phi_ca/phi_an) → V_st ─→ ADSM(结合 V_st) → phi_hat_ca/phi_hat_an
+
+说明：
+1) Cathode/Anode 的输出湿度 phi_ca/phi_an 是 Voltage 子系统的重要输入（影响膜含水量与欧姆过电位）
+2) Voltage 输出 V_st 被 ADSM 当作“可测电压”，用于通过残差驱动湿度估计收敛
+
+
+四、Goto/From 全局标签（命名、含义、单位）
+build_final.m 中 TagVisibility=global 的标签列表如下：
+  I         : 电流 [A]
+  OER       : 氧气过量比 [-]
+  p_ca      : 阴极总压力 [Pa]
+  p_an      : 阳极总压力 [Pa]
+  T_ca      : 阴极温度 [K]
+  T_an      : 阳极温度 [K]
+  valve_a   : 排氢阀开度 [-]
+  phi_ca    : 阴极相对湿度 [-]
+  phi_an    : 阳极相对湿度 [-]
+  V_st      : 电堆电压 [V]
+  lam_m     : 膜含水量（无量纲）
+  phi_hat_ca: 阴极相对湿度估计值 [-]
+  phi_hat_an: 阳极相对湿度估计值 [-]
+  s_sliding : 滑模面（电压残差）[V]
+
+好处：
+  - 顶层与跨子系统信号不需要拉长线，模型更整洁
+代价：
+  - 初学者需要先把“标签列表”过一遍，知道每个 From 取的是哪一路物理量
+
+
+五、各子系统结构要点（对应 build_final.m 的搭建逻辑）
+
+S1 IC（输入工况）
+1) In1：输入电流 I [A]
+2) 5 个 1-D Lookup Table：以 I_lookup 为横轴，查出
+   - OER_lookup, p_ca_kPa_lookup, p_an_kPa_lookup, T_set_K_lookup, valve_a_lookup
+3) Gc/Ga：将 kPa 转为 Pa（*1000）
+4) 温度热惯性（两套完全相同结构，用于阴极与阳极）
+   - Sum( +Tset -T ) → Gain(1/tau) → Integrator(IC=348) → 反馈到 Sum 的负端
+   - 目的：避免温度瞬时跳变；并通过 Integrator 的初值保证仿真初始温度合理
+5) 通过 Goto 广播 I、OER、p_ca、p_an、T_ca、T_an、valve_a
+
+S2 Cathode（阴极湿度动态）
+1) From 读取 I/T_ca/p_ca/OER
+2) Mux 合并为 u（顺序与 cathode_dyn_fcn_code.m 一致）
+3) MATLAB Function：计算 dphi_ca = f(u, phi_ca)
+4) Integrator(IC=0.5)：积分得到 phi_ca，并反馈到 MATLAB Function 的 phi_ca 输入
+5) Goto(phi_ca)：广播阴极湿度
+
+S3 Anode（阳极湿度动态）
+与 Cathode 结构类似，区别在于输入为 I/T_an/p_an/valve_a，输出为 phi_an
+并在 anode_dyn_fcn_code.m 中包含吹扫/排氢导致的携水损失项及过饱和处理项。
+
+S4 Voltage（电压/膜模型）
+1) From 读取 I/T_ca/T_an/p_ca/p_an/phi_ca/phi_an
+2) Mux 合并为 u（顺序与 voltage_fcn_code.m 一致）
+3) MATLAB Function 输出 5 路：
+   - V_st（电堆电压）→ Goto(V_st) 广播 + Out1
+   - U_cell（单电池电压）→ Out2
+   - lambda_m（膜含水量）→ Goto(lam_m) 广播
+   - sigma_m、p_O2_cl：当前版本未用于反馈，直接接 Terminator
+
+S5 ADSM（湿度观测器）
+1) From 读取 I/T_ca/T_an/p_ca/p_an/V_st（其中 V_st 视为“可测量电压”）
+2) Mux 合并为 u
+3) MATLAB Function（adsm_fcn_code.m）输出：
+   - dphi_hat_ca、dphi_hat_an：估计湿度的导数
+   - V_st_hat：预测电堆电压
+   - s_sliding：残差（V_st_meas - V_st_hat）
+4) 两个积分器 Ica/Ian（初值 0.5）
+   - 积分 dphi_hat 得到 phi_hat，并反馈回 MATLAB Function（形成观测器闭环）
+5) Goto(phi_hat_ca/phi_hat_an/s_sliding)：广播估计结果与滑模面
+
+顶层（测试激励 + 显示/记录）
+1) Step：在 t=300s 时把电流从 150A 跳变到 270A，用于观察动态响应
+2) ScopeV：显示 V_st
+3) ScopeH（4 输入）：显示 phi_ca、phi_an、phi_hat_ca、phi_hat_an
+4) ScopeS：显示 s_sliding
+5) To Workspace：输出 V_st_log、s_log、tout_log 便于后处理
+
+
+六、如何运行（推荐顺序）
+1) 打开工程目录后，在 MATLAB 当前路径下依次执行：
+   - run('02_参数初始化\init.m')
+   - run('03_建模与修复脚本\build_final.m')
+2) 打开生成的模型 01_主模型\PEMFC_80kW.slx，点击运行
+3) 观察：
+   - V_st 是否在合理范围（电堆电压随电流增大而降低）
+   - phi_ca/phi_an 是否在合理范围（一般 0~1 附近，过饱和时可能>1）
+   - s_sliding 是否逐渐趋近 0（代表观测器在收敛）
+
+
+七、已知简化与可扩展点（便于后续继续做论文级完善）
+1) ADSM 中的阀开度
+   - 观测器输入没有 valve_a，因此 adsm_fcn_code.m 内部使用 valve_nom=0.05 作为名义值
+   - 若需要让观测器与真实阳极动态更一致，可把 valve_a 也加入 ADSM 输入向量 u
+
+2) Voltage 中的 p_an
+   - 当前版本电压模型未直接使用 p_an，保留是为了后续扩展（例如考虑阳极分压、氢气利用率等）
+
+3) sigma_m、p_O2_cl 当前未参与反馈
+   - 目前用于诊断/扩展接口；如要做更深入控制（空压机控制、加湿控制等），可将其广播/记录
+
+============================================================
+（完）
+============================================================
